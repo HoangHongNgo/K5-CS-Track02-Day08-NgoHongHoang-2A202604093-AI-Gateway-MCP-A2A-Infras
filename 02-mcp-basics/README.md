@@ -1,256 +1,220 @@
-# 02 — MCP Basics (Server + Client)
+# 02 — MCP Basics: từ function Python thành MCP tool
 
-Cùng tool `get_weather`, nhưng giờ tách ra **MCP server độc lập**. Server tự công bố
-tool qua giao thức MCP; bất kỳ client nào (Claude Code, Cursor, hoặc `weather_client.py`)
-cũng cắm vào dùng được — không cần biết code bên trong.
+Demo dùng **dữ liệu thời tiết mô phỏng**, không gọi API thời tiết hoặc LLM,
+không cần API key. Mục tiêu: giữ logic trong function Python, đăng ký function
+với MCP server, rồi khám phá và gọi tool từ một process client riêng.
 
+## Chạy trên Windows PowerShell
+
+Từ thư mục gốc repo, dùng môi trường `.venv` đã tạo:
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install "mcp>=2.0.0,<3"
+.\.venv\Scripts\python.exe -X utf8 .\02-mcp-basics\weather_client.py --show-schema
+
+# Tự chọn thành phố
+.\.venv\Scripts\python.exe -X utf8 .\02-mcp-basics\weather_client.py Hanoi Danang
 ```
-weather_client.py                       weather_server.py
-┌─────────────┐    giao thức MCP    ┌─────────────────┐
-│  list_tools │ ──────────────────▶ │ @mcp.tool()     │
-│  call_tool  │ ◀────────────────── │ get_weather()   │
-└─────────────┘     stdio           └─────────────────┘
-```
 
-## Cách chạy (không cần API key)
+Client tự khởi động server và đóng process server khi kết thúc. Không cần mở
+terminal thứ hai. Có thể chạy từ thư mục khác vì đường dẫn server được tính
+theo vị trí file client. `-X utf8` giúp hiển thị tiếng Việt trên Windows.
+
+Trên macOS/Linux, sau khi cài dependency vào môi trường Python:
 
 ```bash
-pip install -r ../requirements.txt
-python weather_client.py     # client tự khởi động weather_server.py
+python 02-mcp-basics/weather_client.py --show-schema
 ```
 
-Kết quả mong đợi:
+## 1. Trước: một function Python thường
 
+Trong [`weather_functions.py`](weather_functions.py):
+
+```python
+_MOCK_DB = {
+    "Hanoi": "29°C, trời mưa",
+    "Haiphong": "33°C, mưa rào",
+    "Danang": "30°C, nhiều mây",
+}
+
+
+def get_weather(city: str) -> str:
+    """Lấy dữ liệu thời tiết mô phỏng của một thành phố."""
+    if not isinstance(city, str) or not city.strip():
+        raise ValueError("city phải là chuỗi không rỗng")
+    city = city.strip()
+    return f"{city}: {_MOCK_DB.get(city, 'không có dữ liệu mô phỏng')}"
 ```
-Tools server cung cấp:
-  - get_weather: Lấy thời tiết hiện tại của một thành phố.
 
-call_tool get_weather(city='Hanoi'):
-  -> Hanoi: 29°C, trời mưa
+Hàm này không import MCP. Python có thể gọi trực tiếp:
 
-call_tool get_weather(city='Danang'):
-  -> Danang: 30°C, nhiều mây
+```python
+from weather_functions import get_weather
 
-call_tool get_weather(city='Haiphong'):
-  -> Haiphong: 33°C, mưa rào
+print(get_weather("Hanoi"))  # Hanoi: 29°C, trời mưa
 ```
 
-## Files
+Lời gọi trực tiếp chạy hàm ngay trong process hiện tại.
 
-| File | Mô tả |
+## 2. Sau: đăng ký function thành MCP tool
+
+Toàn bộ phần đăng ký trong [`weather_server.py`](weather_server.py):
+
+```python
+from mcp.server.mcpserver import MCPServer
+from weather_functions import get_weather
+
+mcp = MCPServer("weather")
+
+# Truyền đối tượng function, không gọi get_weather() tại đây.
+mcp.tool()(get_weather)
+
+if __name__ == "__main__":
+    mcp.run()  # stdio: client gửi request, server trả response
+```
+
+`mcp.tool()` tạo decorator; `(get_weather)` áp dụng decorator vào hàm có sẵn.
+SDK đăng ký hàm cùng metadata và schema trong server. Logic tra dữ liệu vẫn
+nằm trong function ban đầu. Tool là giao diện MCP để client khám phá và yêu
+cầu server chạy function đó.
+
+Khi định nghĩa hàm ngay trong server, có thể viết tương đương bằng cú pháp:
+
+```python
+@mcp.tool()
+def get_weather(city: str) -> str:
+    """Lấy dữ liệu thời tiết mô phỏng của một thành phố."""
+    # Logic tra dữ liệu như hàm ở trên.
+    return f"{city}: {_MOCK_DB.get(city, 'không có dữ liệu mô phỏng')}"
+```
+
+Đây là **hai cách đăng ký thay thế nhau**; chỉ dùng một cách cho mỗi tool.
+Ví dụ decorator giả sử `_MOCK_DB` cũng được định nghĩa trong server.
+
+SDK suy ra:
+
+| Code Python | Metadata/schema của tool |
 |---|---|
-| `weather_server.py` | MCP server — `@mcp.tool()` tự sinh schema từ type hints + docstring |
-| `weather_client.py` | MCP client — `list_tools` + `call_tool` qua stdio transport |
+| `get_weather` | `name: "get_weather"` |
+| Docstring | `description` |
+| `city: str` | Thuộc tính `city` có `type: "string"` |
+| `city` không có giá trị mặc định | `required: ["city"]` |
+| `-> str` | SDK dùng kiểu trả về để xử lý kết quả; không phải input parameter |
 
----
+`@mcp.tool()` là tiện ích của Python SDK. Giao thức MCP quy định cách công bố
+và gọi tool; không bắt buộc mọi ngôn ngữ phải dùng decorator.
 
-## MCP là gì? Giải thích đơn giản
+## 3. Client hỏi server để xem schema thật
 
-### Phép so sánh: ổ cắm điện chuẩn
+Trong [`weather_client.py`](weather_client.py), sau khi mở kết nối stdio và
+khởi tạo `ClientSession`:
 
-```
-KHÔNG CÓ MCP (mỗi nhà 1 kiểu ổ cắm)
-══════════════════════════════════════
-
-  Quạt ──[phích A]──▶ Ổ cắm nhà 1       ← Quạt chỉ dùng được ở nhà 1
-  Quạt ──[phích B]──▶ Ổ cắm nhà 2       ← Phải đổi phích cho nhà 2
-  Quạt ──[phích C]──▶ Ổ cắm nhà 3       ← Lại đổi phích cho nhà 3
-
-  Mỗi nhà 1 kiểu ổ → mua thiết bị phải xem nhà dùng ổ gì
-
-
-CÓ MCP (chuẩn hoá ổ cắm)
-══════════════════════════
-
-  Quạt  ──┐                    ┌── Nhà 1
-  Tivi  ──┼── ổ cắm chuẩn ──   ├── Nhà 2
-  Máy lạnh┘                    └── Nhà 3
-
-  Viết tool 1 lần → mọi AI app dùng được
-  Viết client 1 lần → mọi tool server cắm vào được
+```python
+tools = await session.list_tools()
+for tool in tools.tools:
+    print(tool.name)
+    print(tool.description)
+    print(tool.input_schema)
 ```
 
-### 3 bước MCP hoạt động
+Chạy với `--show-schema` sẽ in metadata nhận từ server, ví dụ:
 
-```
-Bước 1 — KHÁM PHÁ: "Anh có tool gì?"
-══════════════════════════════════════
-
-  Client                          Server
-    │                               │
-    │── "list_tools()" ───────────▶ │
-    │                               │  Server tự trả lời:
-    │                               │  "Tôi có get_weather(city: str)"
-    │◀── [{name, description,  ──── │  Schema SINH TỰ ĐỘNG
-    │      parameters}]             │  từ type hints + docstring
-    │                               │
-
-  So sánh Function Calling:
-    FC:  Developer viết schema THỦ CÔNG 15+ dòng
-    MCP: @mcp.tool() → schema TỰ SINH từ type hints
-
-
-Bước 2 — GỌI TOOL: "Cho tôi thời tiết HN"
-═══════════════════════════════════════════
-
-  Client                          Server
-    │                               │
-    │── call_tool("get_weather", ─▶ │
-    │    {"city": "Hanoi"})         │
-    │                               │  SERVER thực thi hàm
-    │                               │  get_weather("Hanoi")
-    │◀── "Hanoi: 29°C, mưa" ──────  │
-    │                               │
-
-  So sánh Function Calling:
-    FC:  APP phải tự chạy hàm
-    MCP: SERVER chạy — client không cần biết code bên trong
-
-
-Bước 3 — TÁI SỬ DỤNG: viết 1 lần, dùng mọi nơi
-═════════════════════════════════════════════════
-
-                     ┌── Claude Code
-                     │      "list_tools → get_weather"
-  weather_server.py ─┼── Cursor
-                     │      "list_tools → get_weather"
-                     ├── Gemini CLI
-                     │      "list_tools → get_weather"
-                     └── App tự viết
-                            "list_tools → get_weather"
-
-  1 server phục vụ N client — không sửa dòng code nào
-```
-
----
-
-## So sánh code: Function Calling vs MCP
-
-### Khai báo tool
-
-```
-Function Calling (01):                    MCP (02):
-30 dòng schema viết tay                   4 dòng, tự sinh schema
-
-types.FunctionDeclaration(                @mcp.tool()
-  name="get_weather",                     def get_weather(city: str) -> str:
-  description="Lấy thời tiết...",             """Lấy thời tiết..."""
-  parameters=types.Schema(                    return f"{city}: 29°C"
-    type=types.Type.OBJECT,
-    properties={                           ✅ Schema tự sinh từ:
-      "city": types.Schema(                   city: str    → type: string
-        type=types.Type.STRING,               -> str       → return type
-        description="Tên thành phố"           docstring    → description
-      )
+```json
+{
+  "name": "get_weather",
+  "description": "Lấy dữ liệu thời tiết mô phỏng của một thành phố.",
+  "inputSchema": {
+    "properties": {
+      "city": {"title": "City", "type": "string"}
     },
-    required=["city"],
-  ),
-)
-```
-
-### Nơi thực thi
-
-```
-Function Calling:                          MCP:
-Mọi thứ trong 1 file                      Tách server / client
-
-┌── weather_app.py ──────────┐             ┌── server.py ─────────┐
-│                            │             │  @mcp.tool()         │
-│  schema = {...}            │             │  def get_weather():  │
-│  def get_weather(): ...    │             │      ...             │
-│  model.generate(...)       │             └──────────────────────┘
-│  result = get_weather()    │                       ▲
-│                            │                       │ MCP
-└────────────────────────────┘                       │
-                                           ┌── client.py ─────────┐
-App = schema + hàm + model                 │  list_tools()        │
-    = làm hết mọi thứ                      │  call_tool()         │
-                                           └──────────────────────┘
-
-                                           Client chỉ biết giao thức
-                                           Server chỉ biết logic tool
-```
-
-### Thêm tool mới
-
-```
-Function Calling:                          MCP:
-
-  App A: thêm schema + hàm                  Server: thêm 1 hàm @mcp.tool()
-  App B: copy schema + hàm                  Client A: không đổi (tự khám phá)
-  App C: copy schema + hàm                  Client B: không đổi
-                                            Client C: không đổi
-  3 chỗ phải sửa                             1 chỗ phải sửa
-```
-
----
-
-## Khác biệt so với Function Calling thuần
-
-| | 01-function-calling | 02-mcp-basics |
-|---|---|---|
-| Khai báo schema | Viết tay `FunctionDeclaration` | `@mcp.tool()` tự sinh |
-| Nơi thực thi tool | Trong app gọi model | Trong MCP server riêng |
-| Khám phá tool | Hard-code danh sách | `list_tools()` tại runtime |
-| Dùng lại ở app khác | Copy code | Cắm thêm client |
-
----
-
-## MCP trong thực tế: kết hợp với LLM
-
-Ví dụ trên chỉ demo **lớp giao thức** (không cần API key). Trong production, MCP kết hợp với Function Calling:
-
-```
-┌──────────────────────────────────────────────────────────┐
-│                    Luồng đầy đủ                          │
-│                                                          │
-│  User: "Thời tiết HN?"                                   │
-│    │                                                     │
-│    ▼                                                     │
-│  AI Client (Claude, Cursor...)                           │
-│    │                                                     │
-│    ├─ 1. list_tools() ──▶ MCP Server                     │
-│    │◀── "có get_weather"                                 │
-│    │                                                     │
-│    ├─ 2. Gửi prompt + tool list cho LLM                  │
-│    │◀── LLM dùng FUNCTION CALLING:                       │
-│    │    "gọi get_weather(city='HN')"                     │
-│    │                                                     │
-│    ├─ 3. call_tool("get_weather") ──▶ MCP Server         │
-│    │◀── "HN: 29°C, mưa"                                  │
-│    │                                                     │
-│    ├─ 4. Gửi kết quả cho LLM tổng hợp                    │
-│    │◀── "HN 29°C, mưa, nhớ mang ô!"                      │
-│    │                                                     │
-│    ▼                                                     │
-│  User nhận câu trả lời                                   │
-│                                                          │
-│  Function Calling = LLM quyết định gọi tool nào (bước 2) │
-│  MCP = giao thức kết nối client ↔ server (bước 1, 3)     │
-│  → Chúng BỔ SUNG cho nhau, không thay thế                │
-└──────────────────────────────────────────────────────────┘
-```
-
----
-
-## Đăng ký server với AI client
-
-**Claude Code** (làm 1 lần, dùng mãi):
-
-```bash
-claude mcp add weather -- python /đường/dẫn/tới/weather_server.py
-```
-
-**Gemini CLI**:
-
-```bash
-# Thêm vào ~/.gemini/settings.json
-"mcpServers": {
-  "weather": {
-    "command": "python",
-    "args": ["/đường/dẫn/tới/weather_server.py"]
+    "required": ["city"],
+    "type": "object",
+    "title": "get_weatherArguments"
   }
 }
 ```
 
-Bước tiếp theo: [03-production/](../03-production/) — Auth, Tool Registry, Versioning.
+Đây là schema SDK sinh, không phải JSON client viết tay. Với MCP Python SDK
+v2, thuộc tính Python là `tool.input_schema`; tên trường trên giao thức là
+`inputSchema`.
+
+## 4. Gọi tool qua MCP
+
+```python
+result = await session.call_tool("get_weather", {"city": "Hanoi"})
+for block in result.content:
+    if block.type == "text":
+        print(block.text)  # Hanoi: 29°C, trời mưa
+
+if result.is_error:
+    raise RuntimeError("Gọi tool thất bại")
+```
+
+Luồng thực thi:
+
+```text
+Client                                      Server
+list_tools() -----------------------------> đọc registry tool
+             <----------------------------- tên, mô tả, schema
+call_tool("get_weather", {"city":"Hanoi"}) -> kiểm tra tham số
+                                            get_weather(city="Hanoi")
+             <----------------------------- kết quả MCP
+```
+
+Client không import `get_weather` và không chứa dữ liệu thời tiết. Demo vẫn
+chọn cố định tên `get_weather` và danh sách thành phố; chưa có LLM tự chọn tool.
+Thành phố ngoài dữ liệu mẫu trả về thông báo không có dữ liệu. Tham số thiếu,
+sai kiểu hoặc chuỗi rỗng được trả về dưới dạng lỗi tool.
+
+Kết quả mặc định:
+
+```text
+call_tool get_weather(city='Hanoi'):
+  -> Hanoi: 29°C, trời mưa
+call_tool get_weather(city='Danang'):
+  -> Danang: 30°C, nhiều mây
+call_tool get_weather(city='Haiphong'):
+  -> Haiphong: 33°C, mưa rào
+```
+
+## So với phần 01 Function Calling
+
+Trong phần 01, app khai báo schema Anthropic thủ công và tự chạy hàm:
+
+```python
+# App khai báo cho model biết tool nào có thể yêu cầu.
+TOOLS = [{
+    "name": "get_weather",
+    "description": "Lấy dữ liệu thời tiết mô phỏng của một thành phố",
+    "input_schema": {
+        "type": "object",
+        "properties": {"city": {"type": "string"}},
+        "required": ["city"],
+    },
+}]
+
+# Khi model yêu cầu, app điều phối thực thi trong process của app.
+result = execute_tool(fc.name, fc.input)
+```
+
+Ở phần 02, SDK sinh schema trên server; client dùng giao thức để yêu cầu chạy:
+
+```python
+# Server: đăng ký function có sẵn.
+mcp.tool()(get_weather)
+
+# Client: khám phá schema rồi yêu cầu server thực thi.
+tools = await session.list_tools()
+result = await session.call_tool("get_weather", {"city": "Hanoi"})
+```
+
+Hai demo dùng dữ liệu mô phỏng riêng để chạy độc lập. Trong ứng dụng kết hợp
+LLM + MCP, app lấy schema MCP, chuyển sang định dạng tool của nhà cung cấp
+model, gửi cho model, nhận yêu cầu gọi tool, chuyển yêu cầu sang `call_tool`,
+rồi gửi kết quả về model để tổng hợp câu trả lời. MCP cũng dùng được độc lập
+với model như demo này.
+
+Tham khảo: [Python SDK chính thức](https://github.com/modelcontextprotocol/python-sdk),
+[hướng dẫn chuyển sang SDK v2](https://py.sdk.modelcontextprotocol.io/migration/).
+
+Bước tiếp theo: [03-production](../03-production/) — Auth, Tool Registry, Versioning.

@@ -17,19 +17,14 @@ Chạy trực tiếp:
 
 from mcp.server.mcpserver import MCPServer
 
+from weather_functions import get_weather
+
 mcp = MCPServer("weather")
 
-_MOCK_DB = {
-    "Hanoi": "29°C, trời mưa",
-    "Haiphong": "33°C, mưa rào",
-    "Danang": "30°C, nhiều mây",
-}
-
-
-@mcp.tool()
-def get_weather(city: str) -> str:
-    """Lấy thời tiết hiện tại của một thành phố."""
-    return f"{city}: {_MOCK_DB.get(city, '28°C, không có dữ liệu chi tiết')}"
+# Đăng ký function có sẵn thành MCP tool. Không gọi hàm tại bước này.
+# Tương đương đặt @mcp.tool() ngay trên định nghĩa def get_weather(...).
+# SDK lấy tên hàm, docstring và type hints để sinh metadata + schema.
+mcp.tool()(get_weather)
 
 
 if __name__ == "__main__":
